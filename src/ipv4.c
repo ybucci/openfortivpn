@@ -27,6 +27,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #include <assert.h>
 #include <errno.h>
@@ -1096,17 +1097,8 @@ static inline char *replace_char(char *str, char find, char replace)
 	return str;
 }
 
-#ifdef __APPLE__
-/*
- * macOS split DNS: macOS ignores /etc/resolv.conf for most lookups and
- * resolves per-domain through /etc/resolver/<domain> files instead.
- * Files created here start with a marker line, and only files carrying
- * that marker are ever overwritten or removed.
- */
-#define MACOS_RESOLVER_DIR "/etc/resolver"
-#define MACOS_RESOLVER_MARKER "# managed by openfortivpn\n"
-
-static int macos_domain_is_valid(const char *d)
+#if defined(__APPLE__) || defined(__linux__)
+static int dns_domain_is_valid(const char *d)
 {
 	size_t len = strlen(d);
 
@@ -1121,6 +1113,18 @@ static int macos_domain_is_valid(const char *d)
 	}
 	return 1;
 }
+
+#endif
+
+#ifdef __APPLE__
+/*
+ * macOS split DNS: macOS ignores /etc/resolv.conf for most lookups and
+ * resolves per-domain through /etc/resolver/<domain> files instead.
+ * Files created here start with a marker line, and only files carrying
+ * that marker are ever overwritten or removed.
+ */
+#define MACOS_RESOLVER_DIR "/etc/resolver"
+#define MACOS_RESOLVER_MARKER "# managed by openfortivpn\n"
 
 static int macos_resolver_is_ours(const char *path)
 {
@@ -1151,7 +1155,7 @@ static int macos_write_resolvers(const char *domains, struct in_addr ns1,
 		char path[sizeof(MACOS_RESOLVER_DIR) + 256];
 		FILE *f;
 
-		if (!macos_domain_is_valid(d)) {
+		if (!dns_domain_is_valid(d)) {
 			log_warn("Ignoring invalid DNS domain \"%s\".\n", d);
 			continue;
 		}
@@ -1194,7 +1198,7 @@ static int macos_remove_resolvers(const char *domains)
 	     d = strtok_r(NULL, ", \t", &saveptr)) {
 		char path[sizeof(MACOS_RESOLVER_DIR) + 256];
 
-		if (!macos_domain_is_valid(d))
+		if (!dns_domain_is_valid(d))
 			continue;
 		snprintf(path, sizeof(path), "%s/%s", MACOS_RESOLVER_DIR, d);
 		if (macos_resolver_is_ours(path) && unlink(path) == 0) {
@@ -1252,10 +1256,157 @@ static int macos_unset_split_dns(struct tunnel *tunnel)
 }
 #endif /* __APPLE__ */
 
+#ifdef __linux__
+/*
+ * Linux split DNS through systemd-resolved: the VPN name servers are set on
+ * the tunnel interface only, together with the gateway's domains as routing
+ * domains ("~domain"), so just those domains are resolved through the VPN.
+ * resolved has one server list per link, so the servers of all <split-dns>
+ * entries are merged. No shell is involved.
+ */
+#define RESOLVECTL_PATH "/usr/bin/resolvectl"
+#define MAX_RESOLVECTL_ARGS 64
+
+static int linux_split_dns_active;
+
+static int run_resolvectl(char *const argv[])
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		execv(RESOLVECTL_PATH, argv);
+		_exit(127);
+	}
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status))
+		return -1;
+	return WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int resolved_is_running(void)
+{
+	return access(RESOLVECTL_PATH, X_OK) == 0
+	       && access("/run/systemd/resolve/io.systemd.Resolve", F_OK) == 0;
+}
+
+static void linux_add_domains(char **args, int *n, char **owned, int *nowned,
+                              const char *domains)
+{
+	char *list = strdup(domains);
+	char *saveptr = NULL;
+
+	if (list == NULL)
+		return;
+	for (char *d = strtok_r(list, ", \t", &saveptr); d != NULL;
+	     d = strtok_r(NULL, ", \t", &saveptr)) {
+		char *arg;
+
+		if (!dns_domain_is_valid(d)) {
+			log_warn("Ignoring invalid DNS domain \"%s\".\n", d);
+			continue;
+		}
+		if (*n >= MAX_RESOLVECTL_ARGS - 1)
+			break;
+		if (asprintf(&arg, "~%s", d) < 0)
+			break;
+		args[(*n)++] = arg;
+		owned[(*nowned)++] = arg;
+	}
+	free(list);
+}
+
+static void linux_add_server(char **args, int *n, char **owned, int *nowned,
+                             struct in_addr ns)
+{
+	char *arg;
+
+	if (ns.s_addr == 0 || *n >= MAX_RESOLVECTL_ARGS - 1)
+		return;
+	for (int i = 3; i < *n; i++)
+		if (strcmp(args[i], inet_ntoa(ns)) == 0)
+			return;
+	arg = strdup(inet_ntoa(ns));
+	if (arg == NULL)
+		return;
+	args[(*n)++] = arg;
+	owned[(*nowned)++] = arg;
+}
+
+/* Returns 0 if handled, -1 to fall back to /etc/resolv.conf. */
+static int linux_set_split_dns(struct tunnel *tunnel)
+{
+	struct ipv4_config *c = &tunnel->ipv4;
+	const char *iface = tunnel->ppp_iface[0] ? tunnel->ppp_iface : "ppp0";
+	char *dns_args[MAX_RESOLVECTL_ARGS] = {"resolvectl", "dns", (char *)iface};
+	char *dom_args[MAX_RESOLVECTL_ARGS] = {"resolvectl", "domain", (char *)iface};
+	char *owned[2 * MAX_RESOLVECTL_ARGS];
+	int ndns = 3, ndom = 3, nowned = 0, ret = -1;
+
+	if (c->split_dns_count == 0 && c->dns_suffix == NULL)
+		return -1;
+	if (!resolved_is_running())
+		return -1;
+
+	for (int i = 0; i < c->split_dns_count; i++) {
+		struct split_dns *sd = &c->split_dns[i];
+
+		linux_add_domains(dom_args, &ndom, owned, &nowned, sd->domains);
+		linux_add_server(dns_args, &ndns, owned, &nowned,
+		                 sd->ns1_addr.s_addr ? sd->ns1_addr : c->ns1_addr);
+		linux_add_server(dns_args, &ndns, owned, &nowned,
+		                 sd->ns1_addr.s_addr ? sd->ns2_addr : c->ns2_addr);
+	}
+	if (c->split_dns_count == 0 && c->dns_suffix[0] != '\0') {
+		linux_add_domains(dom_args, &ndom, owned, &nowned, c->dns_suffix);
+		linux_add_server(dns_args, &ndns, owned, &nowned, c->ns1_addr);
+		linux_add_server(dns_args, &ndns, owned, &nowned, c->ns2_addr);
+	}
+	if (ndns > 3 && ndom > 3) {
+		char *noroute[] = {"resolvectl", "default-route", (char *)iface,
+		                   "no", NULL};
+
+		dns_args[ndns] = NULL;
+		dom_args[ndom] = NULL;
+		if (run_resolvectl(dns_args) == 0
+		    && run_resolvectl(dom_args) == 0) {
+			run_resolvectl(noroute);
+			linux_split_dns_active = 1;
+			log_info("Configured split DNS for %d domain(s) on %s.\n",
+			         ndom - 3, iface);
+			ret = 0;
+		} else {
+			log_warn("resolvectl failed, falling back to /etc/resolv.conf.\n");
+		}
+	}
+	for (int i = 0; i < nowned; i++)
+		free(owned[i]);
+	return ret;
+}
+
+static int linux_unset_split_dns(struct tunnel *tunnel)
+{
+	const char *iface = tunnel->ppp_iface[0] ? tunnel->ppp_iface : "ppp0";
+	char *revert[] = {"resolvectl", "revert", (char *)iface, NULL};
+
+	if (!linux_split_dns_active)
+		return -1;
+	linux_split_dns_active = 0;
+	/* The interface is usually gone already: failure is harmless. */
+	run_resolvectl(revert);
+	return 0;
+}
+#endif /* __linux__ */
+
 int ipv4_add_nameservers_to_resolv_conf(struct tunnel *tunnel)
 {
 #ifdef __APPLE__
 	if (macos_set_split_dns(tunnel) == 0)
+		return 0;
+#endif
+#ifdef __linux__
+	if (linux_set_split_dns(tunnel) == 0)
 		return 0;
 #endif
 	int ret = -1;
@@ -1476,6 +1627,10 @@ int ipv4_del_nameservers_from_resolv_conf(struct tunnel *tunnel)
 {
 #ifdef __APPLE__
 	if (macos_unset_split_dns(tunnel) == 0)
+		return 0;
+#endif
+#ifdef __linux__
+	if (linux_unset_split_dns(tunnel) == 0)
 		return 0;
 #endif
 	int ret = -1;
